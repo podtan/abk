@@ -240,6 +240,17 @@ pub struct Logger {
 }
 
 impl Logger {
+    /// The default log home: `$HOME/.trustee/logs` — per-user, owner-
+    /// private (the dir is enforced 0700, files 0600), never a shared
+    /// world-visible temp dir. Falls back to `temp_dir/{agent_name}` only
+    /// when HOME is unset (headless/service contexts).
+    fn default_log_home(agent_name: &str) -> PathBuf {
+        match std::env::var("HOME") {
+            Ok(h) if !h.is_empty() => PathBuf::from(h).join(".trustee").join("logs"),
+            _ => std::env::temp_dir().join(agent_name),
+        }
+    }
+
     /// Initialize logger.
     ///
     /// # Arguments
@@ -269,22 +280,25 @@ impl Logger {
         let timestamp = get_session_timestamp();
         let filename = format!("{}_{}.log", agent_name, timestamp);
 
-        let log_dir = match log_dir {
-            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-            _ => std::env::temp_dir().join(&agent_name),
+        // The log home is the USER'S OWN directory (0700), never a shared
+        // world-visible temp dir. (Owner word 2026-11-30: the /tmp/{agent}
+        // transcripts were redundant next to the checkpoint session store
+        // at ~/.trustee/users/ AND were the credential-leak venue —
+        // nghr 50681510.) Explicit log_dir callers keep their path; only
+        // the default-resolved home is enforced 0700. Fallback: temp_dir
+        // when HOME is unset (headless/service contexts).
+        let (log_dir, is_default_home) = match log_dir {
+            Some(d) if !d.as_os_str().is_empty() => (d.to_path_buf(), false),
+            _ => (Self::default_log_home(&agent_name), true),
         };
 
         std::fs::create_dir_all(&log_dir)
             .with_context(|| format!("Failed to create log directory: {}", log_dir.display()))?;
 
-        // On multi-user systems, the /tmp/{agent_name}/ directory may be created
-        // by one user, preventing others from writing. Set world-writable + sticky
-        // bit (0o1777, same as /tmp itself) so all users can create their own log
-        // files, but only the file owner can delete/rename them.
         #[cfg(unix)]
-        {
+        if is_default_home {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o1777));
+            let _ = std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700));
         }
 
         let log_file = log_dir.join(filename);

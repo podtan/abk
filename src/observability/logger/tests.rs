@@ -221,3 +221,63 @@ fn test_append_heals_preexisting_0664_file() {
     let mode = std::fs::metadata(&log_path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "append must heal group/world-readable log files");
 }
+
+// ---------------------------------------------------------------------------
+// The log home law (owner word 2026-11-30): default logs live under the
+// user's own ~/.trustee/logs (0700), never a shared /tmp dir.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_default_log_home_is_under_home_trustee_logs() {
+    let temp_home = tempdir().unwrap();
+    let original_home = std::env::var("HOME").unwrap_or_default();
+    std::env::set_var("HOME", temp_home.path().to_str().unwrap());
+
+    let logger = Logger::new(None, None).unwrap();
+    let log_file = logger.log_file().to_path_buf();
+
+    std::env::set_var("HOME", original_home); // restore before asserts
+
+    let expected_home = temp_home.path().join(".trustee").join("logs");
+    assert!(
+        log_file.starts_with(&expected_home),
+        "default logs must live under $HOME/.trustee/logs, got {:?}",
+        log_file
+    );
+    assert!(expected_home.exists(), "the default log home must be created");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_default_log_home_is_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_home = tempdir().unwrap();
+    let original_home = std::env::var("HOME").unwrap_or_default();
+    std::env::set_var("HOME", temp_home.path().to_str().unwrap());
+
+    let logger = Logger::new(None, None).unwrap();
+    let log_file = logger.log_file().to_path_buf();
+
+    std::env::set_var("HOME", original_home);
+
+    let dir = log_file.parent().unwrap();
+    let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "the default log home must be owner-only");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_explicit_log_dir_mode_is_respected() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = tempdir().unwrap();
+    let log_dir = temp_dir.path().join("mylogs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let logger = Logger::new(Some(&log_dir), None).unwrap();
+    assert!(logger.log_file().starts_with(&log_dir));
+    // an explicit dir is the caller's property — the logger must not
+    // re-permission it (only the DEFAULT home is enforced 0700)
+    let mode = std::fs::metadata(&log_dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o750, "explicit log dirs keep their mode");
+}
