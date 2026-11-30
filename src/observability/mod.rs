@@ -37,6 +37,10 @@ pub use logger::{init_global_logger, current_log_path, get_global_logger_opt};
 
 pub use logger::{append_to_global_log, strip_ansi};
 
+// Re-export secret redaction (nghr 50681510 class): register process
+// credentials at boot/mint; every log-file write masks them.
+pub use logger::{redact_secrets, register_secret};
+
 // Re-export TUI mode control for suppressing console output in TUI environments
 pub use logger::{set_tui_mode, is_tui_mode};
 

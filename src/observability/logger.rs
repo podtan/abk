@@ -13,6 +13,76 @@ use std::sync::OnceLock;
 static SESSION_START_TIMESTAMP: OnceLock<String> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
+// Secret redaction registry (nghr 50681510 class).
+//
+// Trustee logs / session transcripts are written to world-visible temp
+// directories and capture tool output VERBATIM — any credential that
+// reaches a tee/log write persists world-readable (the Nov 2026 leak:
+// runtime keys in /tmp/trustee/*.log on two hosts). The registry holds
+// secret values registered by the embedding process (its runtime key,
+// enrollment secret, …); EVERY log-file write is masked through
+// [`redact_secrets`] at the single chokepoint (`Logger::append_to_log`).
+// ---------------------------------------------------------------------------
+static REGISTERED_SECRETS: OnceLock<std::sync::RwLock<Vec<String>>> = OnceLock::new();
+
+fn secrets_registry() -> &'static std::sync::RwLock<Vec<String>> {
+    REGISTERED_SECRETS.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Register a secret value for redaction in every log-file write.
+///
+/// Idempotent; values shorter than 8 chars are ignored (masking noise,
+/// not secrets). The registry lives for the process lifetime — the same
+/// lifetime as the credentials themselves. Call at boot and after every
+/// fresh mint.
+pub fn register_secret(secret: &str) {
+    if secret.len() < 8 {
+        return;
+    }
+    let mut reg = secrets_registry().write().expect("secrets registry lock");
+    if !reg.iter().any(|s| s == secret) {
+        reg.push(secret.to_string());
+    }
+}
+
+/// Mask every registered secret in `input` with `<redacted>`.
+///
+/// Longest-first so overlapping registered values mask completely.
+/// Unregistered content passes through byte-for-byte.
+pub fn redact_secrets(input: &str) -> String {
+    let reg = secrets_registry().read().expect("secrets registry lock");
+    if reg.is_empty() {
+        return input.to_string();
+    }
+    let mut order: Vec<usize> = (0..reg.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(reg[i].len()));
+    let mut out = input.to_string();
+    for i in order {
+        let s = reg[i].as_str();
+        if out.contains(s) {
+            out = out.replace(s, "<redacted>");
+        }
+    }
+    out
+}
+
+/// Force a file to owner-only (0o600, unix). The log-file privacy law:
+/// a log that can carry credential material (transcripts capture tool
+/// output verbatim) must never be group/world-readable, even in the
+/// multi-user 0o1777 temp directory.
+fn enforce_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Task-local state — replaces process-global TUI_MODE and GLOBAL_LOGGER.
 //
 // In multi-user deployments (e.g., trustee-web), multiple concurrent
@@ -238,6 +308,7 @@ impl Logger {
     fn initialize_log_file(&self) -> Result<()> {
         let mut file = File::create(&self.log_file)
             .with_context(|| format!("Failed to create log file: {}", self.log_file.display()))?;
+        enforce_private_file(&self.log_file);
 
         let now: DateTime<Utc> = Utc::now();
 
@@ -250,13 +321,21 @@ impl Logger {
     }
 
     /// Append content to log file.
+    ///
+    /// THE REDACTION CHOKEPOINT (nghr 50681510): every tee/log write
+    /// funnels through here, so registered secrets are masked exactly
+    /// once, before anything persists. Also enforces 0o600 on the file —
+    /// heals log files created by pre-fix versions (the 0664 default).
     pub fn append_to_log(&self, content: &str) -> Result<()> {
-        let mut file = OpenOptions::new()
+        let content = redact_secrets(content);
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log_file)
             .with_context(|| format!("Failed to open log file: {}", self.log_file.display()))?;
+        enforce_private_file(&self.log_file);
 
+        let mut file = file;
         write!(file, "{}", content).with_context(|| "Failed to write to log file")?;
         file.flush()?;
 

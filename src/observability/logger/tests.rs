@@ -140,3 +140,84 @@ fn test_log_compact_tool_call() {
         r#"**Tool Request (compact):** {"name":"run_command","arguments":{"command":"docker ps"}}"#
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Secret redaction + log-file privacy (nghr 50681510 class)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_registered_secret_masked_in_log_file() {
+    let temp_dir = tempdir().unwrap();
+    let log_dir = temp_dir.path().join("logs");
+    let logger = Logger::new(Some(&log_dir), None).unwrap();
+    let log_path = logger.log_file().to_path_buf();
+
+    let secret = "a1b2c3d4e5f6g7h8a1b2c3d4e5f6g7h8"; // 32 chars
+    register_secret(secret);
+    logger
+        .append_to_log(&format!("debug echo: runtime_key={secret} end\n"))
+        .unwrap();
+
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !content.contains(secret),
+        "registered secret must never reach the log file"
+    );
+    assert!(content.contains("runtime_key=<redacted>"));
+}
+
+#[test]
+fn test_redact_secrets_longest_first_and_idempotent_registration() {
+    let long = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32
+    let short_inside = "AAAAAAAAAAAAAA"; // 14, substring of long
+    register_secret(long);
+    register_secret(short_inside);
+    register_secret(long); // idempotent: a duplicate must not double-mask
+
+    let out = redact_secrets(&format!("x {short_inside} y {long} z"));
+    assert_eq!(out, "x <redacted> y <redacted> z");
+    // longest-first: masking the short value first would corrupt the
+    // long value's occurrence into "<redacted>AAAA…<redacted>" — the
+    // long value must mask as ONE <redacted>.
+    let mixed = format!("{long}tail{short_inside}");
+    assert_eq!(redact_secrets(&mixed), "<redacted>tail<redacted>");
+}
+
+#[test]
+fn test_short_values_are_not_registered() {
+    let before = redact_secrets("short1");
+    register_secret("short1"); // 6 chars < 8 → ignored
+    assert_eq!(redact_secrets("short1"), before);
+}
+
+#[test]
+fn test_unregistered_content_passes_through() {
+    let sample = "plain diagnostic line 12345";
+    assert_eq!(redact_secrets(sample), sample);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_log_file_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = tempdir().unwrap();
+    let log_dir = temp_dir.path().join("logs");
+    let logger = Logger::new(Some(&log_dir), None).unwrap();
+    let mode = std::fs::metadata(logger.log_file()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "log files must be owner-only");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_append_heals_preexisting_0664_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = tempdir().unwrap();
+    let log_dir = temp_dir.path().join("logs");
+    let logger = Logger::new(Some(&log_dir), None).unwrap();
+    let log_path = logger.log_file().to_path_buf();
+    // simulate a pre-fix world-readable log file
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    logger.append_to_log("heal probe\n").unwrap();
+    let mode = std::fs::metadata(&log_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "append must heal group/world-readable log files");
+}
