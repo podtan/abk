@@ -808,7 +808,88 @@ impl McpClient {
 
         let rpc = self.parse_rpc_response(response, config).await?;
         let result = Self::rpc_result(rpc, config, "tools/call")?;
-        Ok(Self::call_result_from_value(result))
+        let call_result = Self::call_result_from_value(result);
+
+        #[cfg(feature = "registry-mcp-token")]
+        {
+            // THE BRIDGE-WRAPPED 401 (Roshan's surface map, relayed 2026-12-01:
+            // aether-api process_response wraps an upstream non-2xx as a TOOL
+            // RESULT {"status":401,"body":…,"headers":…} — the keyed HTTP
+            // signal never reaches the transport-layer classifier for this
+            // class). Apply the SAME ruled contract to the embedded evidence:
+            // keyed → invalidate + re-send the tool call ONCE; a wrapped 401
+            // with NEITHER key is a deny and passes through as the tool
+            // result (it IS the upstream's answer).
+            if config.token_provider.is_some() && Self::tool_result_wraps_keyed_401(&call_result) {
+                crate::observability::tee_eprintln(&format!(
+                    "[MCP] tool-call result carries a keyed 401 (bridge-wrapped upstream 401) from '{}' — invalidating and retrying the tool call once",
+                    config.name
+                ));
+                if let Some(ref provider) = config.token_provider {
+                    provider.invalidate().await;
+                }
+                let response = self
+                    .post_streamable_with_session_retry(config, &request)
+                    .await?;
+                if !response.status().is_success() {
+                    return Err(RegistryError::McpServerError {
+                        server: config.name.clone(),
+                        message: format!("Tool call failed: HTTP {}", response.status()),
+                    });
+                }
+                let rpc = self.parse_rpc_response(response, config).await?;
+                let result = Self::rpc_result(rpc, config, "tools/call")?;
+                return Ok(Self::call_result_from_value(result));
+            }
+        }
+
+        Ok(call_result)
+    }
+
+    /// The bridge-wrapped-401 detector for tool results (the tool-call leg of
+    /// the ruled trigger contract).
+    ///
+    /// The aether bridge serializes an upstream non-2xx as a tool result
+    /// whose text content is the pretty-JSON object
+    /// `{"status":<u16>,"body":<backend JSON|string>,"headers":{…}}`
+    /// (aether-api `process_response` → aether-mcp `tool_response_to_mcp`).
+    /// A `status: 401` there is keyed when the embedded evidence carries the
+    /// ruled signal — the `WWW-Authenticate: … error="invalid_token"` header
+    /// form OR the pep envelope `{"error":"token_expired"}` body form — and
+    /// unkeyed otherwise (a deny). Consumes nothing; matches the JOINED text
+    /// content (single-item in practice).
+    #[cfg(feature = "registry-mcp-token")]
+    fn tool_result_wraps_keyed_401(call_result: &McpToolCallResult) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(&call_result.content) else {
+            return false;
+        };
+        if v.get("status").and_then(|s| s.as_u64()) != Some(401) {
+            return false;
+        }
+        if let Some(headers) = v.get("headers").and_then(|h| h.as_object()) {
+            for (name, value) in headers {
+                if name.eq_ignore_ascii_case("www-authenticate") {
+                    if let Some(s) = value.as_str() {
+                        if s.to_ascii_lowercase().contains("error=\"invalid_token\"") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(body) = v.get("body") {
+            let parsed = match body {
+                Value::Object(_) => Some(body.clone()),
+                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                _ => None,
+            };
+            if let Some(b) = parsed {
+                if b.get("error").and_then(|e| e.as_str()) == Some("token_expired") {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Build the tool-call result from a `tools/call` result value (shared by
@@ -1344,6 +1425,151 @@ mod tests {
             1,
             "a connect-refusal must not trigger a re-mint exchange"
         );
+    }
+
+    // -- THE BRIDGE-WRAPPED 401 (the tool-call leg of the contract) ----------
+    //
+    // Roshan's surface map (relayed 2026-12-01): aether-api's
+    // process_response wraps an upstream non-2xx as a TOOL RESULT
+    // {"status":401,"body":…,"headers":…} — the keyed HTTP signal never
+    // reaches the transport-layer classifier for this class. The client
+    // applies the SAME ruled contract to the embedded evidence.
+
+    /// One-shot TCP server for tools/CALL sequences: each entry is either
+    /// "ok" (a real tool result) or "wrapped401" / "wrapped-deny" (a 200
+    /// JSON-RPC reply whose result carries the aether bridge's wrapped
+    /// upstream-401 shape, keyed / unkeyed respectively).
+    #[cfg(feature = "registry-mcp-token")]
+    fn serve_tool_calls(script: &[&str], saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script: Vec<String> = script.iter().map(|s| s.to_string()).collect();
+        std::thread::spawn(move || {
+            for step in &script {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Ok(mut v) = saw_auth.lock() {
+                    v.push(
+                        req.lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    );
+                }
+                let inner = match step.as_str() {
+                    "ok" => r#"{"content":[{"type":"text","text":"tool output"}],"isError":false}"#,
+                    // The aether wrap, byte-shaped per source (protocol.rs
+                    // tool_response_to_mcp pretty-serializes process_response's
+                    // {"status":401,"body":…,"headers":…} into the text item):
+                    "wrapped401" => r#"{"content":[{"type":"text","text":"{\n  \"status\": 401,\n  \"body\": {\n    \"error\": \"token_expired\",\n    \"detail\": \"auth degraded (retryable=false)\"\n  },\n  \"headers\": {\n    \"content-type\": \"application/json\"\n  }\n}"}],"isError":true}"#,
+                    "wrapped401-keyed-header" => r#"{"content":[{"type":"text","text":"{\n  \"status\": 401,\n  \"body\": {},\n  \"headers\": {\n    \"www-authenticate\": \"Bearer error=\\\"invalid_token\\\"\"\n  }\n}"}],"isError":true}"#,
+                    "wrapped-deny" => r#"{"content":[{"type":"text","text":"{\n  \"status\": 401,\n  \"body\": {\n    \"error\": \"access_denied\"\n  },\n  \"headers\": {}\n}"}],"isError":true}"#,
+                    other => return,
+                };
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#,
+                    inner
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            let _ = listener;
+        });
+        addr
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn bridge_wrapped_keyed_401_tool_result_re_mints_and_retries() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+        let saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = serve_tool_calls(&["wrapped401", "ok"], saw_auth.clone());
+
+        let config = McpServerConfig::new("wrapped-keyed", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let result = client
+            .call_tool(&config, "probe", json!({}))
+            .await
+            .expect("the retry must succeed");
+        assert!(!result.is_error, "the retry's real output must return");
+        assert_eq!(result.content, "tool output");
+
+        let auth = saw_auth.lock().unwrap().clone();
+        assert_eq!(auth.len(), 2, "exactly two tool-call requests expected");
+        assert!(
+            auth[0].to_ascii_lowercase().ends_with("mock-bearer-1"),
+            "first attempt carries the first mint: {:?}",
+            auth[0]
+        );
+        assert!(
+            auth[1].to_ascii_lowercase().ends_with("mock-bearer-2"),
+            "the retry must carry the RE-MINTED bearer: {:?}",
+            auth[1]
+        );
+        assert_eq!(exchanges.lock().unwrap().len(), 2, "initial + re-mint");
+    }
+
+    /// The header-form wrap (www-authenticate inside the wrapped headers)
+    /// is keyed too.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn bridge_wrapped_header_keyed_401_re_mints() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+        let saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = serve_tool_calls(&["wrapped401-keyed-header", "ok"], saw_auth.clone());
+
+        let config = McpServerConfig::new("wrapped-header", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let result = client.call_tool(&config, "probe", json!({})).await.unwrap();
+        assert!(!result.is_error);
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            2,
+            "the header-form wrap is keyed: initial + re-mint"
+        );
+    }
+
+    /// THE WRAPPED-DENY NEGATIVE: a wrapped 401 with NEITHER keyed signal is
+    /// a deny — the tool result passes through AS THE ANSWER, zero extra
+    /// exchanges, exactly one request.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn bridge_wrapped_deny_401_tool_result_passes_through_without_re_mint() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+        let saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = serve_tool_calls(&["wrapped-deny"], saw_auth.clone());
+
+        let config = McpServerConfig::new("wrapped-deny", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let result = client.call_tool(&config, "probe", json!({})).await.unwrap();
+        assert!(result.is_error, "the deny tool result IS the answer");
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            1,
+            "a wrapped deny must not trigger a re-mint exchange"
+        );
+        assert_eq!(saw_auth.lock().unwrap().len(), 1, "exactly one request");
     }
 }
 
