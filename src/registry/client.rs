@@ -364,13 +364,27 @@ impl McpClient {
     /// Send an authenticated MCP request.
     ///
     /// With `registry-mcp-token`, a 401 response triggers a single
-    /// invalidated retry: the dynamic token provider's cached token is
-    /// dropped via [`pep::token_provider::TokenProvider::invalidate`] and
-    /// the request is rebuilt and re-sent exactly once. Defense-in-depth
-    /// for tokens that are rejected by the resource server before the
-    /// provider's cache believes they expired (nghr 199c4801; pep 849e7528
-    /// added the invalidate hook for exactly this). Static-token configs
-    /// have nothing to refresh and are not retried.
+    /// invalidated retry — but ONLY when the 401 carries the RULED keyed
+    /// token-invalidity signal (CPO ruling 2026-12-01, nghr c4db37e9):
+    /// `401 + WWW-Authenticate: Bearer error="invalid_token"` (the aether
+    /// RFC 6750 form) OR `401` with the pep JSON envelope body
+    /// `{"error":"token_expired",…}` (the fame/payam pep-middleware form —
+    /// two wire encodings of ONE verdict). A BARE 401 (a deny — e.g. a
+    /// Cedar AuthorizationFailed surfaced as 403/401 without either key)
+    /// NEVER re-mints: re-minting on a deny manufactures the exact
+    /// sibling-session sweep churn this cure exists to kill. A 503 and a
+    /// connect-refused/timeout are retry-later faults, never re-mints.
+    /// A transport error that is NOT connect/timeout is treated as a
+    /// 401-CANDIDATE (the lying-transport form: a bridge that fails closed
+    /// on an upstream 401 manifests client-side as a dead connection —
+    /// paydar's Site C specimen, 2026-12-01) and runs the same single
+    /// invalidate + re-mint + retry-once path. The per-request cost stays
+    /// bounded by the retry-once law and the provider's single-flight mint
+    /// gate. Static-token configs have nothing to refresh and are not
+    /// retried. The cached token is dropped via
+    /// [`pep::token_provider::TokenProvider::invalidate`] and the request
+    /// is rebuilt and re-sent exactly once (nghr 199c4801; pep 849e7528
+    /// added the invalidate hook for exactly this).
     async fn send_with_retry(
         &self,
         build_request: impl Fn() -> reqwest::RequestBuilder,
@@ -384,14 +398,57 @@ impl McpClient {
         #[cfg(not(feature = "registry-mcp-token"))]
         self.apply_auth_static(&mut http_request, config);
 
-        let response = Self::send_one(http_request, config).await?;
+        let response = match Self::send_raw(http_request).await {
+            Ok(response) => response,
+            Err(e) => {
+                #[cfg(feature = "registry-mcp-token")]
+                {
+                    // The lying-transport 401-candidate: the connection died
+                    // MID-REQUEST (not connect-refused, not a timeout) while
+                    // a dynamic provider was attached — the bridge may have
+                    // failed closed on an upstream 401. One invalidate +
+                    // re-mint + retry, then surface whatever the retry says.
+                    let candidate = config.token_provider.is_some()
+                        && !e.is_connect()
+                        && !e.is_timeout();
+                    if candidate {
+                        crate::observability::tee_eprintln(&format!(
+                            "[MCP] transport-shaped 401-candidate from '{}' (connection died mid-request) — invalidating and retrying once",
+                            config.name
+                        ));
+                        if let Some(ref provider) = config.token_provider {
+                            provider.invalidate().await;
+                        }
+                        let mut http_request = build_request();
+                        self.apply_auth(&mut http_request, config).await;
+                        return Self::send_one(http_request, config).await;
+                    }
+                }
+                return Err(Self::map_send_error(e, config));
+            }
+        };
 
         #[cfg(feature = "registry-mcp-token")]
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             && config.token_provider.is_some()
         {
+            // Consume the 401 to classify it. Safe for every caller: a
+            // non-2xx response's body is never read downstream (callers
+            // format the status into an error), so consuming it here only
+            // sharpens the diagnostic.
+            let keyed = Self::consume_and_classify_unauthorized(response).await;
+            if !keyed {
+                crate::observability::tee_eprintln(&format!(
+                    "[MCP] 401 from '{}' carries NO keyed invalid_token signal (deny) — NOT re-minting",
+                    config.name
+                ));
+                return Err(RegistryError::McpServerError {
+                    server: config.name.clone(),
+                    message: "HTTP 401 - unauthorized (deny: no keyed invalid_token signal); not re-minted".to_string(),
+                });
+            }
             crate::observability::tee_eprintln(&format!(
-                "[MCP] 401 from '{}' — cached token rejected; invalidating and retrying once",
+                "[MCP] 401 (keyed invalid_token) from '{}' — cached token rejected; invalidating and retrying once",
                 config.name
             ));
             if let Some(ref provider) = config.token_provider {
@@ -405,16 +462,60 @@ impl McpClient {
         Ok(response)
     }
 
+    /// Send without mapping the error — the caller needs [`reqwest::Error`]
+    /// intact to classify transport failures (connect/timeout vs the
+    /// lying-transport 401-candidate).
+    async fn send_raw(
+        http_request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        http_request.send().await
+    }
+
+    /// Send with the registry error mapping (the retry paths' second attempt
+    /// and any send whose error needs no transport classification).
     async fn send_one(
         http_request: reqwest::RequestBuilder,
         config: &McpServerConfig,
     ) -> RegistryResult<reqwest::Response> {
-        http_request.send().await.map_err(|e| {
-            RegistryError::McpServerError {
-                server: config.name.clone(),
-                message: format!("HTTP request failed: {}", e),
+        Self::send_raw(http_request)
+            .await
+            .map_err(|e| Self::map_send_error(e, config))
+    }
+
+    /// Map a raw send error into the registry error type.
+    fn map_send_error(e: reqwest::Error, config: &McpServerConfig) -> RegistryError {
+        RegistryError::McpServerError {
+            server: config.name.clone(),
+            message: format!("HTTP request failed: {}", e),
+        }
+    }
+
+    /// The RULED keyed token-invalidity classifier for a 401 response.
+    ///
+    /// Two wire encodings of ONE verdict (the trigger contract, CPO ruling
+    /// 2026-12-01):
+    /// 1. `WWW-Authenticate` carrying `error="invalid_token"` (RFC 6750 §3 —
+    ///    the aether form; matched case-insensitively on the parameter).
+    /// 2. the pep JSON envelope body `{"error":"token_expired",…}` (the
+    ///    fame/payam pep-middleware form).
+    ///
+    /// A 401 with NEITHER key is a DENY (authorization said no) — the
+    /// caller must not re-mint. Consumes the response.
+    #[cfg(feature = "registry-mcp-token")]
+    async fn consume_and_classify_unauthorized(response: reqwest::Response) -> bool {
+        use reqwest::header::WWW_AUTHENTICATE;
+        if let Some(www_auth) = response.headers().get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()) {
+            if www_auth.to_ascii_lowercase().contains("error=\"invalid_token\"") {
+                return true;
             }
-        })
+        }
+        let body = response.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if v.get("error").and_then(|e| e.as_str()) == Some("token_expired") {
+                return true;
+            }
+        }
+        false
     }
 
     /// Fetch tools from an MCP server (dispatches on transport).
@@ -863,15 +964,22 @@ mod tests {
     // TokenProviderEnum is a closed enum, so a refreshable custom provider
     // can't be injected through the public config path; invalidate semantics
     // (incl. enum dispatch) are proven by pep's own unit tests. These tests
-    // prove the retry MECHANICS in abk: one invalidated re-send after a 401,
-    // success on the second attempt, no retry loop on persistent 401, and no
-    // spurious retry when the first attempt succeeds.
+    // prove the retry MECHANICS in abk: one invalidated re-send after a KEYED
+    // 401 (the CPO trigger contract, nghr c4db37e9), success on the second
+    // attempt, no retry loop on persistent 401, no spurious retry when the
+    // first attempt succeeds — and the NEGATIVE space: a bare 401 (deny), a
+    // 503, and a connect-refusal NEVER re-mint.
 
-    /// One-shot TCP server. Serves `statuses` in order (e.g. ["401", "200"]);
-    /// a "200" entry answers with a valid empty tools/list JSON-RPC reply.
-    /// Returns the bound address (tests append /message via the client).
+    /// One-shot TCP server. Serves `statuses` in order:
+    ///   "200"          → valid empty tools/list JSON-RPC reply
+    ///   "401-keyed"    → 401 + `WWW-Authenticate: Bearer error="invalid_token"` (the aether RFC 6750 form)
+    ///   "401-envelope" → 401 + the pep JSON envelope body (the fame/payam form)
+    ///   "401-bare"     → 401 with NEITHER key (the deny form)
+    ///   "503"          → 503 (retry-later, never a re-mint)
+    /// Every response also records the request's `Authorization` header into
+    /// `saw_auth` (the resolution-probe observable).
     #[cfg(feature = "registry-mcp-token")]
-    fn serve_sequential(statuses: &[&str]) -> std::net::SocketAddr {
+    fn serve_sequential(statuses: &[&str], saw_auth: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>) -> std::net::SocketAddr {
         use std::io::{Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -879,22 +987,43 @@ mod tests {
         let statuses: Vec<String> = statuses.iter().map(|s| s.to_string()).collect();
         std::thread::spawn(move || {
             let body = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+            let envelope = br#"{"error":"token_expired","retryable":true,"detail":"auth degraded (retryable=false): userinfo returned HTTP 400 ... invalid_token"}"#;
             for status in &statuses {
                 let (mut stream, _) = listener.accept().unwrap();
+                // Read the request head (+ small body) and capture the bearer.
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).unwrap_or(0);
-                let status_line = if status == "200" {
-                    "HTTP/1.1 200 OK"
-                } else {
-                    "HTTP/1.1 401 Unauthorized"
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(saw) = &saw_auth {
+                    let auth = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_default();
+                    if let Ok(mut v) = saw.lock() {
+                        v.push(auth);
+                    }
+                }
+                let (status_line, extra_header, resp_body): (&str, &str, &[u8]) = match status.as_str() {
+                    "200" => ("HTTP/1.1 200 OK", "", body),
+                    "401-keyed" => (
+                        "HTTP/1.1 401 Unauthorized",
+                        "WWW-Authenticate: Bearer error=\"invalid_token\", error_description=\"The oauth2 session associated to this token is revoked\"\r\n",
+                        envelope,
+                    ),
+                    "401-envelope" => ("HTTP/1.1 401 Unauthorized", "", envelope),
+                    "401-bare" => ("HTTP/1.1 401 Unauthorized", "", br#"{"error":"access_denied"}"#),
+                    "503" => ("HTTP/1.1 503 Service Unavailable", "", br#"{"error":"temporarily_unavailable"}"#),
+                    other => ("HTTP/1.1 500 Internal Server Error", "", other.as_bytes()),
                 };
                 let resp = format!(
-                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     status_line,
-                    body.len()
+                    extra_header,
+                    resp_body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(body.as_slice());
+                let _ = stream.write_all(resp_body);
             }
             // Hold the listener open until the test drops its client; any
             // UNEXPECTED extra request (retry loop bug) would block here and
@@ -905,13 +1034,19 @@ mod tests {
     }
 
     #[cfg(feature = "registry-mcp-token")]
-    #[tokio::test]
-    async fn unauthorized_is_retried_once_then_succeeds() {
-        let addr = serve_sequential(&["401", "200"]);
-        let config = McpServerConfig::new("retry-ok", &format!("http://{addr}"))
-            .with_token_provider(pep::token_provider::TokenProviderEnum::Static(
+    fn static_provider_config(name: &str, addr: std::net::SocketAddr) -> McpServerConfig {
+        McpServerConfig::new(name, &format!("http://{addr}")).with_token_provider(
+            pep::token_provider::TokenProviderEnum::Static(
                 pep::token_provider::StaticTokenProvider::new("fixed-token".to_string()),
-            ));
+            ),
+        )
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn keyed_unauthorized_is_retried_once_then_succeeds() {
+        let addr = serve_sequential(&["401-keyed", "200"], None);
+        let config = static_provider_config("retry-ok", addr);
         let client = McpClient::new();
         let tools = client.fetch_tools(&config).await.unwrap();
         assert!(tools.is_empty(), "second attempt must succeed with empty tools");
@@ -919,12 +1054,9 @@ mod tests {
 
     #[cfg(feature = "registry-mcp-token")]
     #[tokio::test]
-    async fn persistent_unauthorized_fails_after_single_retry() {
-        let addr = serve_sequential(&["401", "401"]);
-        let config = McpServerConfig::new("retry-fail", &format!("http://{addr}"))
-            .with_token_provider(pep::token_provider::TokenProviderEnum::Static(
-                pep::token_provider::StaticTokenProvider::new("fixed-token".to_string()),
-            ));
+    async fn persistent_keyed_unauthorized_fails_after_single_retry() {
+        let addr = serve_sequential(&["401-keyed", "401-keyed"], None);
+        let config = static_provider_config("retry-fail", addr);
         let client = McpClient::new();
         let result = client.fetch_tools(&config).await;
         assert!(result.is_err(), "double 401 must surface as an error");
@@ -932,17 +1064,286 @@ mod tests {
 
     #[cfg(feature = "registry-mcp-token")]
     #[tokio::test]
-    async fn success_first_try_makes_no_second_request() {
-        // The server thread handles exactly ONE request; any spurious retry
-        // would hang on accept() and fail the test via its own completion.
-        let addr = serve_sequential(&["200"]);
-        let config = McpServerConfig::new("no-retry", &format!("http://{addr}"))
-            .with_token_provider(pep::token_provider::TokenProviderEnum::Static(
-                pep::token_provider::StaticTokenProvider::new("fixed-token".to_string()),
-            ));
+    async fn pep_envelope_401_is_retried_once_then_succeeds() {
+        // The fame/payam wire shape: 401 + {"error":"token_expired",…} with
+        // NO WWW-Authenticate header — the second encoding of the same
+        // verdict; the trigger contract keys on BOTH.
+        let addr = serve_sequential(&["401-envelope", "200"], None);
+        let config = static_provider_config("envelope-ok", addr);
         let client = McpClient::new();
         let tools = client.fetch_tools(&config).await.unwrap();
         assert!(tools.is_empty());
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn bare_401_deny_never_re_mints() {
+        // THE RULING'S NEGATIVE HALF: a 401 without the keyed signal is a
+        // deny — one request total, no re-mint, the error surfaces.
+        let addr = serve_sequential(&["401-bare"], None);
+        let config = static_provider_config("deny", addr);
+        let client = McpClient::new();
+        let result = client.fetch_tools(&config).await;
+        assert!(result.is_err(), "deny 401 must surface as an error");
+        let msg = format!("{}", result.unwrap_err());
+        assert!(
+            msg.contains("not re-minted"),
+            "the deny error must name the no-re-mint decision: {msg}"
+        );
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn http_503_never_re_mints() {
+        let addr = serve_sequential(&["503"], None);
+        let config = static_provider_config("unavailable", addr);
+        let client = McpClient::new();
+        let result = client.fetch_tools(&config).await;
+        assert!(result.is_err(), "503 must surface as an error");
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn success_first_try_makes_no_second_request() {
+        // The server thread handles exactly ONE request; any spurious retry
+        // would hang on accept() and fail the test via its own completion.
+        let addr = serve_sequential(&["200"], None);
+        let config = static_provider_config("no-retry", addr);
+        let client = McpClient::new();
+        let tools = client.fetch_tools(&config).await.unwrap();
+        assert!(tools.is_empty());
+    }
+
+    // -- THE RESOLUTION PROBE (the CPO acceptance bar, nghr c4db37e9) --------
+    //
+    // The missing law the fixed-token pins could not prove: after the
+    // keyed-401 invalidate, the RETRY must carry a DIFFERENT bearer on the
+    // wire. Proven with the REAL ServiceAccountTokenProvider against a mock
+    // IdP (discovery + token endpoint issuing counter-unique tokens) — the
+    // provider is the production type, the invalidate → re-mint → changed
+    // bearer chain is observed at the HTTP layer, not asserted from a stub.
+
+    /// Mock IdP: `GET /.well-known/openid-configuration` → discovery doc
+    /// pointing at the mock token endpoint; `POST /token` → RFC 8693-shaped
+    /// TokenResponse with a counter-unique access token. Records the number
+    /// of token exchanges.
+    #[cfg(feature = "registry-mcp-token")]
+    fn serve_mock_idp(exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let is_discovery = req.starts_with("GET /.well-known/openid-configuration");
+                if is_discovery {
+                    let doc = format!(
+                        "{{\"issuer\":\"http://{addr}\",\"jwks_uri\":\"http://{addr}/jwks\",\"token_endpoint\":\"http://{addr}/token\"}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        doc.len(),
+                        doc
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // Token exchange: issue a counter-unique bearer.
+                    let mut count = exchanges.lock().unwrap().len();
+                    count += 1;
+                    let token = format!("mock-bearer-{count}");
+                    exchanges.lock().unwrap().push(token.clone());
+                    let body = format!(
+                        "{{\"access_token\":\"{token}\",\"token_type\":\"Bearer\",\"expires_in\":900}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[cfg(feature = "registry-mcp-token")]
+    fn service_account_provider(issuer_url: &str) -> pep::token_provider::TokenProviderEnum {
+        use pep::token_provider::{ServiceAccountConfig, ServiceAccountTokenProvider};
+        pep::token_provider::TokenProviderEnum::ServiceAccount(
+            ServiceAccountTokenProvider::new(ServiceAccountConfig {
+                service_token: "mock-service-token".to_string(),
+                issuer_url: issuer_url.to_string(),
+                client_id: "pdt-api".to_string(),
+                client_secret: None,
+                audience: "pdt-api".to_string(),
+                scope: Some("openid groups".to_string()),
+            }),
+        )
+    }
+
+    /// THE RESOLUTION PROBE: keyed 401 → invalidate → RE-MINT → the retry's
+    /// Authorization header MUST differ from the first request's. The
+    /// observable is the wire, not a stub's internal state.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn keyed_401_re_mint_changes_the_bearer_on_the_wire() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+        let saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = serve_sequential(&["401-keyed", "200"], Some(saw_auth.clone()));
+
+        let config = McpServerConfig::new("resolution-probe", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let tools = client.fetch_tools(&config).await.unwrap();
+        assert!(tools.is_empty());
+
+        let auth = saw_auth.lock().unwrap().clone();
+        assert_eq!(auth.len(), 2, "exactly two MCP requests expected");
+        assert!(
+            auth[0].to_ascii_lowercase().starts_with("authorization: bearer mock-bearer-1"),
+            "first request must carry the first mint: {:?}",
+            auth[0]
+        );
+        assert!(
+            auth[1].to_ascii_lowercase().starts_with("authorization: bearer mock-bearer-2"),
+            "the retry must carry the RE-MINTED bearer: {:?}",
+            auth[1]
+        );
+        assert_ne!(auth[0], auth[1], "the bearer MUST change across the re-mint");
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            2,
+            "exactly two IdP exchanges expected (initial + re-mint)"
+        );
+    }
+
+    /// The deny negative, observed at the IdP: a bare 401 runs ZERO extra
+    /// exchanges — the cached token is NOT dropped.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn deny_401_runs_no_extra_exchange() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+        let addr = serve_sequential(&["401-bare"], None);
+
+        let config = McpServerConfig::new("deny-probe", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let result = client.fetch_tools(&config).await;
+        assert!(result.is_err());
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            1,
+            "a deny must not trigger a re-mint exchange"
+        );
+    }
+
+    /// The lying-transport 401-candidate: the server accepts the connection
+    /// and dies mid-request (no response bytes) — the client treats it as a
+    /// 401-candidate, re-mints ONCE, and the retry carries the new bearer.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn lying_transport_runs_the_candidate_path_once() {
+        use std::io::{Read, Write};
+
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+
+        // MCP server: first connection accepted then dropped mid-request
+        // (the fail-closed-bridge shape); second connection answers 200.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_auth: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saw = saw_auth.clone();
+        std::thread::spawn(move || {
+            let body = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+            let mut first = true;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if first {
+                    first = false;
+                    // Consume the request, then close WITHOUT answering —
+                    // the client sees a mid-request transport death.
+                    drop(stream);
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Ok(mut v) = saw.lock() {
+                    v.push(
+                        req.lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    );
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body.as_slice());
+            }
+        });
+
+        let config = McpServerConfig::new("lying-transport", &format!("http://{addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let tools = client.fetch_tools(&config).await.unwrap();
+        assert!(tools.is_empty(), "the retry after the re-mint must succeed");
+
+        let auth = saw_auth.lock().unwrap().clone();
+        assert_eq!(auth.len(), 1, "exactly one answered request expected");
+        assert!(
+            auth[0].to_ascii_lowercase().starts_with("authorization: bearer mock-bearer-2"),
+            "the retry must carry the RE-MINTED bearer (first mint died with the connection): {:?}",
+            auth[0]
+        );
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            2,
+            "exactly two IdP exchanges expected (initial + the candidate re-mint)"
+        );
+    }
+
+    /// A connect-refusal (service down) is NOT a 401-candidate: zero extra
+    /// exchanges, the error surfaces as a transport failure.
+    #[cfg(feature = "registry-mcp-token")]
+    #[tokio::test]
+    async fn connect_refusal_never_mints() {
+        let exchanges: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issuer = serve_mock_idp(exchanges.clone());
+
+        // Bind a port and immediately drop the listener: nothing listens →
+        // connect-refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let config = McpServerConfig::new("dead-service", &format!("http://{dead_addr}"))
+            .with_token_provider(service_account_provider(&issuer));
+        let client = McpClient::new();
+        let result = client.fetch_tools(&config).await;
+        assert!(result.is_err(), "connect-refused must surface as an error");
+        assert_eq!(
+            exchanges.lock().unwrap().len(),
+            1,
+            "a connect-refusal must not trigger a re-mint exchange"
+        );
     }
 }
 
