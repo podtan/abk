@@ -429,6 +429,7 @@ impl McpToolLoader {
         Ok(McpToolExecutionResult {
             content: result.content,
             success: !result.is_error,
+            send_body_bytes: result.send_body_bytes,
         })
     }
 }
@@ -440,6 +441,11 @@ pub struct McpToolExecutionResult {
     pub content: String,
     /// Whether the execution was successful.
     pub success: bool,
+    /// THE BODY-SIZE-AT-SEND INSTRUMENT (Roshan 767ed646 §2c): the byte
+    /// length of the serialized JSON-RPC request at send, carried through
+    /// so the harness's Tool Execution log can place it beside the Args
+    /// line. 0 = not captured.
+    pub send_body_bytes: usize,
 }
 
 // ---------------------------------------------------------------------------

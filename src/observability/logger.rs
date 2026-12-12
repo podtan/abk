@@ -628,22 +628,29 @@ impl Logger {
     /// * `tool_args` - Arguments passed to the tool.
     /// * `result` - Tool execution result.
     /// * `success` - Whether the tool execution was successful.
+    /// * `send_body_bytes` - THE BODY-SIZE-AT-SEND INSTRUMENT (Roshan
+    ///   767ed646 §2c): the serialized JSON-RPC request's byte length at
+    ///   the send moment, logged BESIDE the Args line so the
+    ///   empty-arguments class (parse had it, answer lost it) is
+    ///   attributable — 0 = not captured (local CATS tools / legacy paths).
     pub fn log_tool_execution(
         &self,
         tool_name: &str,
         tool_args: &str,
         result: &str,
         success: bool,
+        send_body_bytes: usize,
     ) -> Result<()> {
         let now: DateTime<Utc> = Utc::now();
         let status = if success { "Result" } else { "Error" };
 
         // Log to file with timestamp only (remove console printing to avoid duplicates)
         let content = format!(
-            "### Tool Execution - {}\n\n**Tool:** {}\n**Args:** {}\n**{}:** {}\n\n",
+            "### Tool Execution - {}\n\n**Tool:** {}\n**Args:** {}\n**Body at send:** {} bytes\n**{}:** {}\n\n",
             now.to_rfc3339(),
             tool_name,
             tool_args,
+            send_body_bytes,
             status,
             result
         );

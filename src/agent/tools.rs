@@ -13,7 +13,8 @@ struct LoggerCallback<'a> {
 impl<'a> cats::ExecutionCallback for LoggerCallback<'a> {
     fn on_tool_start(&mut self, _: &str, _: &str) {}
     fn on_tool_complete(&mut self, name: &str, args: &str, result: &str, success: bool) {
-        let _ = self.logger.log_tool_execution(name, args, result, success);
+        // CATS tools are local — no JSON-RPC send, so the body-size datum is 0.
+        let _ = self.logger.log_tool_execution(name, args, result, success, 0);
     }
     fn on_compact_log(&mut self, json: &str) {
         let _ = self.logger.log_compact_tool_call(json);
@@ -78,17 +79,20 @@ impl super::Agent {
                     .execute_tool(&tc.function.name, &tc.function.arguments)
                     .await;
 
-                let (content, success) = match mcp_result {
-                    Ok(r) => (r.content, r.success),
-                    Err(e) => (format!("MCP tool error: {}", e), false),
+                let (content, success, send_body_bytes) = match mcp_result {
+                    Ok(r) => (r.content, r.success, r.send_body_bytes),
+                    Err(e) => (format!("MCP tool error: {}", e), false, 0),
                 };
 
-                // Log the execution
+                // Log the execution — the body-size-at-send datum rides
+                // beside the Args line (the empty-arguments instrument,
+                // Roshan 767ed646 §2c).
                 let _ = self.logger.log_tool_execution(
                     &tc.function.name,
                     &tc.function.arguments,
                     &content,
                     success,
+                    send_body_bytes,
                 );
 
                 // Extract description from MCP tool arguments

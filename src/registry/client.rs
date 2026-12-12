@@ -795,6 +795,22 @@ impl McpClient {
             })),
         };
 
+        // THE BODY-SIZE-AT-SEND INSTRUMENT (Roshan 767ed646 §2c, CPO-routed
+        // 2026-12-12): the empty-arguments class lost tool-call arguments
+        // DOWNSTREAM of the harness's parse — the record must show what the
+        // client actually serialized AT SEND. Measured on the exact struct
+        // reqwest will serialize (rb.json(body) → serde_json::to_vec), so a
+        // "title not provided" answer with a large send-size indicts the
+        // transport/server, and one with a tiny/empty-args send-size indicts
+        // the client's send path.
+        let send_body_bytes = serde_json::to_vec(&request)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        crate::observability::tee_eprintln(&format!(
+            "[MCP] tool-call send: server '{}' tool '{}' — serialized JSON-RPC body {} bytes",
+            config.name, tool_name, send_body_bytes
+        ));
+
         let response = self
             .post_streamable_with_session_retry(config, &request)
             .await?;
@@ -808,7 +824,8 @@ impl McpClient {
 
         let rpc = self.parse_rpc_response(response, config).await?;
         let result = Self::rpc_result(rpc, config, "tools/call")?;
-        let call_result = Self::call_result_from_value(result);
+        let mut call_result = Self::call_result_from_value(result);
+        call_result.send_body_bytes = send_body_bytes;
 
         #[cfg(feature = "registry-mcp-token")]
         {
@@ -839,7 +856,9 @@ impl McpClient {
                 }
                 let rpc = self.parse_rpc_response(response, config).await?;
                 let result = Self::rpc_result(rpc, config, "tools/call")?;
-                return Ok(Self::call_result_from_value(result));
+                let mut retry_result = Self::call_result_from_value(result);
+                retry_result.send_body_bytes = send_body_bytes;
+                return Ok(retry_result);
             }
         }
 
@@ -924,6 +943,7 @@ impl McpClient {
             content: text_content,
             is_error,
             raw_content: content,
+            send_body_bytes: 0,
         }
     }
 
@@ -945,6 +965,16 @@ impl McpClient {
                 "arguments": arguments
             })),
         };
+
+        // THE BODY-SIZE-AT-SEND INSTRUMENT — legacy transport leg (same
+        // contract as the streamable path above).
+        let send_body_bytes = serde_json::to_vec(&request)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        crate::observability::tee_eprintln(&format!(
+            "[MCP] tool-call send: server '{}' tool '{}' — serialized JSON-RPC body {} bytes (legacy transport)",
+            config.name, tool_name, send_body_bytes
+        ));
 
         let response = self
             .send_with_retry(|| self.http_client.post(&message_url).json(&request), config)
@@ -980,7 +1010,9 @@ impl McpClient {
                 message: "No result in tool call response".to_string(),
             })?;
 
-        Ok(Self::call_result_from_value(result))
+        let mut call_result = Self::call_result_from_value(result);
+        call_result.send_body_bytes = send_body_bytes;
+        Ok(call_result)
     }
 }
 
@@ -993,6 +1025,11 @@ pub struct McpToolCallResult {
     pub is_error: bool,
     /// The raw content array from the MCP response.
     pub raw_content: Value,
+    /// THE BODY-SIZE-AT-SEND INSTRUMENT (Roshan 767ed646 §2c): the byte
+    /// length of the serialized JSON-RPC request at the moment of send.
+    /// 0 = not captured (no send measured — e.g. a result built outside a
+    /// tool-call send). Logged beside the harness's Args line.
+    pub send_body_bytes: usize,
 }
 
 #[cfg(test)]
