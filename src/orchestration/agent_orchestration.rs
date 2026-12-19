@@ -247,6 +247,14 @@ pub async fn run_workflow<A: AgentContext>(agent: &mut A, max_iterations: u32, c
             GenerateResult::ToolCalls { calls: tool_calls, content, reasoning } => {
                 // Execute tools and continue loop
                 handle_tool_calls(agent, tool_calls, content, reasoning, cancel_token.as_ref()).await?;
+                // Per-turn budget reset (5f191266 §5a): the no-op retry
+                // budget is PER-TURN, not per-workflow — a productive
+                // ToolCalls turn re-arms it. The fatal specimens (one
+                // recovered no-op early + one independent no-op anywhere
+                // later in the SAME workflow) died on the workflow-lifetime
+                // budget; each turn now gets its own. Fail-loud on two
+                // CONSECUTIVE no-ops is unchanged.
+                noop_retry_count = 0;
             }
             GenerateResult::Content { text: response_text, reasoning } => {
                 // nghr b29371e2: a turn with reasoning but neither content nor
@@ -265,6 +273,24 @@ pub async fn run_workflow<A: AgentContext>(agent: &mut A, max_iterations: u32, c
                             "⚠️ Anomalous no-op turn: {} — retrying once (nghr b29371e2)",
                             shape
                         ));
+                        // (b) Nudge on retry (5f191266 §5b): the bare
+                        // `continue` re-asked the SAME history — a model
+                        // stalled on this context stalled again (the elan
+                        // fatal specimen: two reasoning-only turns). Inject
+                        // a synthetic user turn naming the failure so the
+                        // retry is not context-identical. Fail-loud
+                        // PRESERVED: the second occurrence still errors
+                        // below.
+                        agent.chat_formatter_mut().add_user_message(
+                            format!(
+                                "[no-op guard] Your previous turn was anomalous: {}. Re-emit the tool call or the final answer now — an empty turn completes nothing (nghr b29371e2).",
+                                shape
+                            ),
+                            None,
+                        );
+                        agent.log_info(
+                            "⚠️ No-op guard: synthetic nudge injected — the retry is not context-identical",
+                        );
                         continue;
                     }
                     let err = "Anomalous no-op turn repeated: content and tool calls both absent — failing loud instead of silent completion (nghr b29371e2)";
@@ -378,6 +404,10 @@ pub async fn run_workflow_streaming<A: AgentContext>(agent: &mut A, max_iteratio
                     GenerateResult::ToolCalls { calls: tool_calls, content, reasoning } => {
                         // Execute tools and continue loop
                         handle_tool_calls(agent, tool_calls, content, reasoning, cancel_token.as_ref()).await?;
+                        // Per-turn budget reset (5f191266 §5a) — same
+                        // contract as the non-streaming path: a productive
+                        // turn re-arms the no-op retry budget.
+                        noop_retry_count = 0;
                         continue;
                     }
                     GenerateResult::Content { text: response_text, reasoning } => {
@@ -399,6 +429,19 @@ pub async fn run_workflow_streaming<A: AgentContext>(agent: &mut A, max_iteratio
                                     "⚠️ Anomalous no-op turn: {} — retrying once (nghr b29371e2)",
                                     shape
                                 ));
+                                // (b) Nudge on retry (5f191266 §5b) — same
+                                // contract as the non-streaming path: the
+                                // retry must not be context-identical.
+                                agent.chat_formatter_mut().add_user_message(
+                                    format!(
+                                        "[no-op guard] Your previous turn was anomalous: {}. Re-emit the tool call or the final answer now — an empty turn completes nothing (nghr b29371e2).",
+                                        shape
+                                    ),
+                                    None,
+                                );
+                                agent.log_info(
+                                    "⚠️ No-op guard: synthetic nudge injected — the retry is not context-identical",
+                                );
                                 continue;
                             }
                             let err = "Anomalous no-op turn repeated: content and tool calls both absent — failing loud instead of silent completion (nghr b29371e2)";
@@ -444,9 +487,15 @@ pub async fn run_workflow_streaming<A: AgentContext>(agent: &mut A, max_iteratio
                             max_stream_retries, err_msg
                         )).context("Streaming workflow failed");
                     }
-                    // Use configurable retry strategy
-                    let delay = agent.retry_strategy()
-                        .delay_secs(stream_retry_count - 1, agent.retry_base_delay_seconds());
+                    // Use configurable retry strategy — lifted to the
+                    // rate-limit cooldown floor when the failure is a typed
+                    // 429 (the birth-loss class fix, paydar f5218e68 §b).
+                    let delay = retry_delay_for(
+                        agent.retry_strategy(),
+                        agent.retry_base_delay_seconds(),
+                        crate::api_error::is_rate_limited(&*e),
+                        stream_retry_count - 1,
+                    );
                     agent.output_sink().emit(OutputEvent::Error {
                         message: format!("Streaming failed (retryable, attempt {}/{}): {} — retrying in {}s", stream_retry_count, max_stream_retries, err_msg, delay),
                         context: None,
@@ -460,6 +509,31 @@ pub async fn run_workflow_streaming<A: AgentContext>(agent: &mut A, max_iteratio
                 }
             }
         }
+    }
+}
+
+/// Cooldown floor for rate-limited retries (the birth-loss class fix,
+/// paydar f5218e68 §b): a 429 needs a cooldown, not the strategy's 1/2/4s
+/// — an instant retry re-enters the provider client's own 4-attempt
+/// Retry-After loop (60s default per attempt) and multiplies the burn.
+/// 30s ≈ half the provider client's no-header default.
+const RATE_LIMIT_COOLDOWN_FLOOR_SECS: u64 = 30;
+
+/// Retry delay for an LLM-call failure: the configured strategy delay,
+/// lifted to the rate-limit cooldown floor when the error chain carries a
+/// typed 429. The floor is a FLOOR, not a cap — a strategy delay above it
+/// passes through unchanged.
+fn retry_delay_for(
+    strategy: crate::config::RetryStrategy,
+    base: u64,
+    rate_limited: bool,
+    attempt: u32,
+) -> u64 {
+    let delay = strategy.delay_secs(attempt, base);
+    if rate_limited {
+        delay.max(RATE_LIMIT_COOLDOWN_FLOOR_SECS)
+    } else {
+        delay
     }
 }
 
@@ -504,9 +578,15 @@ async fn generate_with_retry<A: AgentContext>(agent: &mut A) -> Result<GenerateR
                 if crate::api_error::is_terminal_api_error(&*e) {
                     return Err(e);
                 }
+                let rate_limited = crate::api_error::is_rate_limited(&*e);
                 last_error = Some(e);
                 if attempt < agent.max_retries() {
-                    let delay = agent.retry_strategy().delay_secs(attempt, agent.retry_base_delay_seconds());
+                    let delay = retry_delay_for(
+                        agent.retry_strategy(),
+                        agent.retry_base_delay_seconds(),
+                        rate_limited,
+                        attempt,
+                    );
                     tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
                 }
             }
@@ -801,5 +881,49 @@ mod noop_turn_tests {
         let reasoning = Some("thinking".to_string());
         assert!(!is_anomalous_noop_turn("Here is the answer.", &reasoning));
         assert!(!is_anomalous_noop_turn("Yes.", &None));
+    }
+}
+
+#[cfg(test)]
+mod retry_delay_tests {
+    use super::{retry_delay_for, RATE_LIMIT_COOLDOWN_FLOOR_SECS};
+    use crate::config::RetryStrategy;
+
+    /// A rate-limited retry never rides the strategy's sub-floor delays —
+    /// the 1/2/4s exponential ladder is an instant-retry shape that
+    /// re-enters the provider's own Retry-After loop (the birth-loss
+    /// class, paydar f5218e68 §b).
+    #[test]
+    fn rate_limited_delay_hits_the_cooldown_floor() {
+        for strategy in [
+            RetryStrategy::Fixed,
+            RetryStrategy::Exponential,
+            RetryStrategy::Linear,
+        ] {
+            for attempt in 0..3u32 {
+                let d = retry_delay_for(strategy, 1, true, attempt);
+                assert!(
+                    d >= RATE_LIMIT_COOLDOWN_FLOOR_SECS,
+                    "{strategy:?} attempt {attempt}: {d}s < floor"
+                );
+            }
+        }
+    }
+
+    /// A non-rate-limited retry keeps the strategy delay EXACTLY — the
+    /// floor must never widen the transient-error path.
+    #[test]
+    fn transient_delay_is_untouched() {
+        assert_eq!(retry_delay_for(RetryStrategy::Exponential, 1, false, 0), 1);
+        assert_eq!(retry_delay_for(RetryStrategy::Exponential, 1, false, 1), 2);
+        assert_eq!(retry_delay_for(RetryStrategy::Exponential, 1, false, 2), 4);
+        assert_eq!(retry_delay_for(RetryStrategy::Linear, 3, false, 2), 9);
+    }
+
+    /// A strategy delay ABOVE the floor passes through unchanged when
+    /// rate-limited (the floor is a floor, not a cap).
+    #[test]
+    fn floor_is_a_floor_not_a_cap() {
+        assert_eq!(retry_delay_for(RetryStrategy::Exponential, 60, true, 3), 480);
     }
 }

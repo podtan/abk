@@ -254,7 +254,56 @@ impl LlmProvider for OpenAIProvider {
             // multi-byte characters split across chunk edges (nghr b33d3efc).
             let mut line_buffer = crate::text::SseBuffer::new();
 
-            while let Some(chunk_result) = byte_stream.next().await {
+            // FIRST-BYTE BOUND (the silent-hold 429 class, paydar f5218e68
+            // §b): a provider that accepts the streaming request then holds
+            // it with ZERO bytes before failing (~4min/attempt observed on
+            // elan) burns the attempt's full request lifetime — 4 attempts
+            // × ~4min + 7s of strategy sleeps ≈ a 16.5-min doomed-seat loss.
+            // Bound ONLY the first byte: an established stream paces itself
+            // (reasoning models pause mid-stream), and the 600s request
+            // timeout still bounds the whole body. Tunable via
+            // LLM_FIRST_BYTE_TIMEOUT_SECS (default 30s).
+            let first_byte_timeout_secs = std::env::var("LLM_FIRST_BYTE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            let seeded_first = match tokio::time::timeout(
+                std::time::Duration::from_secs(first_byte_timeout_secs),
+                byte_stream.next(),
+            )
+            .await
+            {
+                Err(_elapsed) => {
+                    let msg = format!(
+                        "Stream first-byte timeout: no data within {}s — failing this attempt early (the silent-hold 429 class)",
+                        first_byte_timeout_secs
+                    );
+                    if !caller_tui_mode {
+                        eprint!("\n⚠️  {}\n", msg);
+                    }
+                    if let Some(logger) = &task_logger {
+                        let _ = logger.append_to_log(&format!("\n⚠️  {}\n", msg));
+                    }
+                    let _ = tx.send(Err(anyhow::anyhow!(msg)));
+                    return;
+                }
+                Ok(item) => item,
+            };
+
+            // The first item was pre-fetched under the bound above; the loop
+            // drains it first, then reads unbounded.
+            let mut pending_first = Some(seeded_first);
+            loop {
+                let chunk_result = match pending_first.take() {
+                    Some(pre_fetched) => match pre_fetched {
+                        Some(ok_or_err) => ok_or_err,
+                        None => break,
+                    },
+                    None => match byte_stream.next().await {
+                        Some(ok_or_err) => ok_or_err,
+                        None => break,
+                    },
+                };
                 match chunk_result {
                     Ok(bytes) => {
                         line_buffer.push(&bytes);

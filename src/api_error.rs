@@ -59,6 +59,26 @@ pub fn is_terminal_api_error(err: &(dyn StdError + 'static)) -> bool {
     false
 }
 
+/// Walk the error chain (via `source()`) for a typed [`ApiStatusError`]
+/// carrying status 429 (rate limit). The orchestration retry branches use
+/// this to apply a cooldown floor instead of the strategy's 1/2/4s —
+/// instant retries after a rate limit re-enter the provider's own
+/// Retry-After loop and multiply the burn (the birth-loss class, paydar
+/// f5218e68 §b: 4 requests × ~4min provider hold + 7s of strategy sleeps ≈
+/// a 16.5-min doomed-seat loss). Untyped errors are never rate-limit
+/// classified; the FIRST typed error in the chain decides (mirrors
+/// [`is_terminal_api_error`]'s shape).
+pub fn is_rate_limited(err: &(dyn StdError + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if let Some(api_err) = e.downcast_ref::<ApiStatusError>() {
+            return api_err.status == 429;
+        }
+        current = e.source();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +165,32 @@ mod tests {
             body: "rate limited".into(),
         };
         assert!(!is_terminal_api_error(&retryable));
+    }
+
+    /// The 429 cooldown-floor classifier (the birth-loss class fix): a
+    /// typed 429 — direct or through a context wrapper — is rate-limited;
+    /// every other status and every untyped error is not.
+    #[test]
+    fn rate_limit_classification() {
+        let limited = ApiStatusError {
+            status: 429,
+            body: "Rate limited (429)".into(),
+        };
+        assert!(is_rate_limited(&limited));
+        let wrapped = Wrapped(Box::new(ApiStatusError {
+            status: 429,
+            body: "rate limited through context".into(),
+        }));
+        let e: &(dyn StdError + 'static) = &wrapped;
+        assert!(is_rate_limited(e));
+        for status in [400u16, 401, 408, 500, 503] {
+            let other = ApiStatusError {
+                status,
+                body: "x".into(),
+            };
+            assert!(!is_rate_limited(&other), "{status} is not a rate limit");
+        }
+        let io_err = std::io::Error::new(std::io::ErrorKind::Other, "connection refused");
+        assert!(!is_rate_limited(&io_err));
     }
 }

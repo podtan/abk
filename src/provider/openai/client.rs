@@ -117,7 +117,18 @@ impl HttpClient {
                             max_retries
                         );
                         tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                        last_error = Some(anyhow::anyhow!("Rate limited (429)"));
+                        // Typed rate-limit error (the birth-loss class fix,
+                        // paydar f5218e68 §b): the orchestration retry
+                        // branches classify via the error chain — an untyped
+                        // string hid the status from is_rate_limited() and
+                        // the cooldown floor never applied. ApiStatusError{
+                        // 429} stays retryable (is_terminal excludes 429)
+                        // but is now DETECTABLE. The "Rate limited (429)"
+                        // literal survives in the body for log greps.
+                        last_error = Some(anyhow::Error::new(crate::api_error::ApiStatusError {
+                            status: 429,
+                            body: "Rate limited (429)".to_string(),
+                        }));
                         continue;
                     }
 
